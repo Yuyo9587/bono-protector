@@ -236,6 +236,7 @@ footer{text-align:center;font-size:12px;color:var(--gris);margin:26px 0 10px}
         <div id="vPegarMsg"></div>
         <button class="btn btn-oro" onclick="cargarPedido()">Cargar pedido</button>
       </div>
+      <div id="vCompResumen"></div>
       <h3 class="cond" style="font-size:20px;margin-top:18px;text-transform:uppercase;color:var(--rojo-osc)">Esperando pago</h3>
       <div id="vListaPend"></div>
       <h3 class="cond" style="font-size:20px;margin-top:18px;text-transform:uppercase;color:var(--rojo-osc)">Ventas confirmadas</h3>
@@ -265,7 +266,7 @@ footer{text-align:center;font-size:12px;color:var(--gris);margin:26px 0 10px}
       </div>
       <div class="card">
         <h2>Respaldo</h2>
-        <p class="muted">Todo queda guardado en este celular. Bajá una copia de vez en cuando, por si cambiás de celular o borrás el navegador.</p>
+        <p class="muted">Todo queda guardado en este celular. Bajá una copia de vez en cuando (incluye los comprobantes), por si cambiás de celular o borrás el navegador.</p>
         <button class="btn btn-borde" onclick="bajarRespaldo()">Bajar copia de respaldo</button>
         <button class="btn btn-borde" onclick="document.getElementById('fResp').click()">Recuperar desde una copia</button>
         <input type="file" id="fResp" accept=".json" class="oculto" onchange="subirRespaldo(this)">
@@ -278,6 +279,7 @@ footer{text-align:center;font-size:12px;color:var(--gris);margin:26px 0 10px}
 <!-- Modal genérico -->
 <div class="modal oculto" id="modal" onclick="if(event.target===this)cerrarModal()"><div class="caja" id="modalCaja"></div></div>
 <div class="toast" id="toast"></div>
+<input type="file" id="fComp" accept="image/*,application/pdf" class="oculto" onchange="archivoElegido(this)">
 
 <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script>
@@ -449,6 +451,11 @@ function pintar(){
   const pend = D.ventas.filter(v => v.estado === 'pend'), vend = D.ventas.filter(v => v.estado === 'vend').sort((a,b)=>b.confirmado-a.confirmado);
   $('vListaPend').innerHTML = pend.length ? pend.map(tarjetaVenta).join('') : '<p class="vacio">No hay pedidos esperando pago.</p>';
   $('vListaVend').innerHTML = vend.length ? vend.map(tarjetaVenta).join('') : '<p class="vacio">Todavía no confirmaste ventas.</p>';
+  const transf = D.ventas.filter(v => !(v.forma && /efectivo/i.test(v.forma)));
+  const sinComp = transf.filter(v => !v.comp).length;
+  $('vCompResumen').innerHTML = !transf.length ? '' : sinComp
+    ? `<div class="aviso">🧾 Comprobantes: tenés <b>${transf.length - sinComp} de ${transf.length}</b> pedidos por transferencia con su comprobante. Te ${sinComp===1?'falta 1':'faltan ' + sinComp} (los que tienen el botón rojo <b>Adjuntar comprobante</b>).</div>`
+    : `<div class="aviso ok">🧾 Todos los pedidos por transferencia tienen su comprobante (${transf.length}).</div>`;
 }
 function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;'); }
 function fechaCorta(t){ return new Date(t).toLocaleString('es-AR',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}); }
@@ -460,11 +467,86 @@ function tarjetaVenta(v){
     <div class="chips">${v.nums.map(n=>`<span class="chip">${n}</span>`).join('')}</div>
     <div class="muted" style="margin-top:6px">Total ${pesos(v.nums.length*PRECIO)} · ${p ? 'Pedido el ' + fechaCorta(v.creado) : 'Confirmado el ' + fechaCorta(v.confirmado) + (v.forma ? ' · ' + esc(v.forma) : '')}</div>
     <div class="acc">
+      ${v.comp ? `<button class="btn btn-oro btn-chico" onclick="verComprobante('${v.id}')">🧾 Ver comprobante</button>`
+               : (v.forma && /efectivo/i.test(v.forma) ? '' : `<button class="btn btn-borde btn-chico" style="border-color:#f3b4b4;color:#8f1016" onclick="adjuntar('${v.id}')">📎 Adjuntar comprobante</button>`)}
       ${p ? `<button class="btn btn-rojo btn-chico" onclick="confirmarVenta('${v.id}')">✓ Llegó el pago · Confirmar</button>
              <button class="btn btn-gris btn-chico" onclick="cancelarVenta('${v.id}')">Cancelar pedido</button>`
           : `<button class="btn btn-wa btn-chico" onclick="mandarConfirmacion('${v.id}')">Reenviar confirmación</button>
              <button class="btn btn-gris btn-chico" onclick="cancelarVenta('${v.id}')">Anular venta</button>`}
     </div></div>`;
+}
+
+/* ========= Comprobantes (se guardan aparte, en IndexedDB, porque ocupan más lugar) ========= */
+let _db = null;
+function abrirDB(){
+  if (_db) return Promise.resolve(_db);
+  return new Promise((ok, mal) => {
+    const r = indexedDB.open('bonoProtectorComprobantes', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('archivos');
+    r.onsuccess = () => { _db = r.result; ok(_db); };
+    r.onerror = () => mal(r.error);
+  });
+}
+function dbOp(modo, fn){ return abrirDB().then(db => new Promise((ok, mal) => { const tx = db.transaction('archivos', modo); const st = tx.objectStore('archivos'); const req = fn(st); tx.oncomplete = () => ok(req && req.result); tx.onerror = () => mal(tx.error); })); }
+const compGet = id => dbOp('readonly', st => st.get(id));
+const compPut = (id, val) => dbOp('readwrite', st => st.put(val, id));
+const compDel = id => dbOp('readwrite', st => st.delete(id));
+const compTodos = () => abrirDB().then(db => new Promise(ok => { const out = {}; const tx = db.transaction('archivos'); tx.objectStore('archivos').openCursor().onsuccess = e => { const c = e.target.result; if (c){ out[c.key] = c.value; c.continue(); } else ok(out); }; }));
+
+function leerComoDataURL(file){ return new Promise((ok, mal) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = mal; r.readAsDataURL(file); }); }
+function achicarImagen(file){
+  return leerComoDataURL(file).then(url => new Promise(ok => {
+    const img = new Image();
+    img.onload = () => {
+      const max = 1400, k = Math.min(1, max / Math.max(img.width, img.height));
+      const cv = document.createElement('canvas'); cv.width = Math.round(img.width * k); cv.height = Math.round(img.height * k);
+      const cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(img, 0, 0, cv.width, cv.height);
+      ok(cv.toDataURL('image/jpeg', 0.72));
+    };
+    img.onerror = () => ok(url);
+    img.src = url;
+  }));
+}
+
+let _adjuntarA = null;
+function adjuntar(id){ _adjuntarA = id; $('fComp').value = ''; $('fComp').click(); }
+function archivoElegido(inp){
+  const f = inp.files[0], id = _adjuntarA; if (!f || !id) return;
+  const esPdf = f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
+  if (esPdf && f.size > 4 * 1024 * 1024){ toast('Ese PDF es muy pesado (más de 4 MB)'); return; }
+  toast('Guardando comprobante…');
+  (esPdf ? leerComoDataURL(f) : achicarImagen(f))
+    .then(data => compPut(id, { data, tipo: esPdf ? 'pdf' : 'img', nombre: f.name, fecha: Date.now() }))
+    .then(() => { const v = D.ventas.find(x => x.id === id); if (v){ v.comp = true; guardar(); } pintar(); cerrarModal(); toast('Comprobante guardado ✓'); })
+    .catch(() => toast('No se pudo guardar. Probá de nuevo.'));
+}
+function verComprobante(id){
+  const v = D.ventas.find(x => x.id === id); if (!v) return;
+  compGet(id).then(c => {
+    if (!c){ v.comp = false; guardar(); pintar(); toast('No encontré el comprobante'); return; }
+    window._compActual = c;
+    abrirModal(`<h3>Comprobante</h3>
+      <p class="muted" style="margin:4px 0 10px">${esc(v.nombre)} · Números ${v.nums.join(', ')} · ${pesos(v.nums.length*PRECIO)}</p>
+      ${c.tipo === 'img' ? `<img src="${c.data}" style="width:100%;border-radius:10px;border:1px solid var(--linea)">`
+                         : `<div class="aviso">Es un archivo PDF (${esc(c.nombre)}). Tocá <b>Abrir</b> para verlo.</div>`}
+      <button class="btn btn-oro" onclick="abrirComp('${c.tipo === 'pdf' ? 'ver' : 'bajar'}', '${id}')">${c.tipo === 'pdf' ? 'Abrir PDF' : 'Descargar imagen'}</button>
+      <button class="btn btn-borde" onclick="adjuntar('${id}')">Cambiar por otro</button>
+      <button class="btn btn-gris" onclick="quitarComp('${id}')">Quitar comprobante</button>
+      <button class="btn btn-gris" onclick="cerrarModal()">Cerrar</button>`);
+  });
+}
+function abrirComp(modo, id){
+  const c = window._compActual, v = D.ventas.find(x => x.id === id); if (!c) return;
+  fetch(c.data).then(r => r.blob()).then(b => {
+    const url = URL.createObjectURL(b);
+    if (modo === 'ver'){ window.open(url, '_blank'); return; }
+    const a = document.createElement('a'); a.href = url;
+    a.download = 'Comprobante ' + v.nums.join('-') + ' ' + v.nombre.replace(/[^\wáéíóúñÁÉÍÓÚÑ ]/g,'') + (c.tipo === 'pdf' ? '.pdf' : '.jpg');
+    a.click();
+  });
+}
+function quitarComp(id){
+  compDel(id).then(() => { const v = D.ventas.find(x => x.id === id); if (v){ v.comp = false; guardar(); } pintar(); cerrarModal(); toast('Comprobante quitado'); });
 }
 
 /* Guardar configuración */
@@ -565,7 +647,7 @@ function cancelarVenta(id){
     <button class="btn btn-rojo" onclick="borrarVenta('${id}')">Sí, ${que}</button>
     <button class="btn btn-gris" onclick="cerrarModal()">No, volver</button>`);
 }
-function borrarVenta(id){ D.ventas = D.ventas.filter(x => x.id !== id); guardar(); pintar(); cerrarModal(); toast('Listo, números liberados'); }
+function borrarVenta(id){ compDel(id).catch(()=>{}); D.ventas = D.ventas.filter(x => x.id !== id); guardar(); pintar(); cerrarModal(); toast('Listo, números liberados'); }
 
 /* Tocar un número de la grilla */
 function tocarNumero(n){
@@ -611,24 +693,32 @@ function exportarExcel(){
   D.ventas.slice().sort((a,b)=>a.nums[0]-b.nums[0]).forEach(v => v.nums.forEach(n => filas.push({
     'Número': n, 'Nombre y apellido': v.nombre, 'DNI': v.dni, 'Teléfono': v.tel,
     'Estado': v.estado === 'vend' ? 'Vendido' : 'Esperando pago', 'Forma de pago': v.forma || '',
-    'Importe': PRECIO, 'Fecha': fechaCorta(v.confirmado || v.creado)
+    'Importe': PRECIO, 'Fecha': fechaCorta(v.confirmado || v.creado),
+    'Comprobante': v.comp ? 'Sí' : ((v.forma && /efectivo/i.test(v.forma)) ? 'No corresponde' : 'Falta')
   })));
   libres().forEach(n => filas.push({'Número': n, 'Estado': 'Disponible'}));
   filas.sort((a,b)=>a['Número']-b['Número']);
   const ws = XLSX.utils.json_to_sheet(filas);
-  ws['!cols'] = [{wch:9},{wch:28},{wch:12},{wch:15},{wch:16},{wch:15},{wch:9},{wch:14}];
+  ws['!cols'] = [{wch:9},{wch:28},{wch:12},{wch:15},{wch:16},{wch:15},{wch:9},{wch:14},{wch:14}];
   const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Bono Protector 1151-1200');
   XLSX.writeFile(wb, 'Bono_Protector_1151-1200.xlsx');
 }
 function bajarRespaldo(){
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([JSON.stringify(D,null,1)], {type:'application/json'}));
-  a.download = 'respaldo_bono_protector_' + new Date().toISOString().slice(0,10) + '.json'; a.click();
+  compTodos().catch(() => ({})).then(comps => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(Object.assign({}, D, {comprobantes: comps}))], {type:'application/json'}));
+    a.download = 'respaldo_bono_protector_' + new Date().toISOString().slice(0,10) + '.json'; a.click();
+  });
 }
 function subirRespaldo(inp){
   const f = inp.files[0]; if (!f) return;
-  f.text().then(t => { const x = JSON.parse(t); if (!x.ventas) throw 0; D = x; guardar(); iniciarVendedorRefresco(); toast('Copia recuperada'); })
-         .catch(() => toast('Ese archivo no es una copia válida'));
+  f.text().then(t => {
+    const x = JSON.parse(t); if (!x.ventas) throw 0;
+    const comps = x.comprobantes || {}; delete x.comprobantes;
+    D = x; guardar();
+    return Promise.all(Object.keys(comps).map(k => compPut(k, comps[k])));
+  }).then(() => { iniciarVendedorRefresco(); toast('Copia recuperada'); })
+    .catch(() => toast('Ese archivo no es una copia válida'));
   inp.value = '';
 }
 function iniciarVendedorRefresco(){ const c=D.config||{}; $('fVend').value=c.vend||''; $('fWa').value=c.wa||''; $('fTitular').value=c.titular||''; $('fBanco').value=c.banco||''; $('fAlias').value=c.alias||''; $('fCbu').value=c.cbu||''; pintar(); }
